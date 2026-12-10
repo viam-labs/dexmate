@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import time
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -39,6 +40,7 @@ class Gripper(GripperBase, EasyResource):
     collision: str
     _closed = False
     _moving = 0
+    _percent_move = 0  # bumped by each set_percent_open and by stop(); older moves see it and end
     _model: dict | None = None
 
     @classmethod
@@ -120,7 +122,47 @@ class Gripper(GripperBase, EasyResource):
 
         return await asyncio.to_thread(check)
 
+    # Percent open is DexGripper only (it has set_mode; F5D6 hands don't). The F5D6 hands open and close
+    # in two steps to clear the thumb, which a straight line between the poses would skip.
+    async def set_percent_open(self, percent_open: float, *, extra=None, timeout=None, **kwargs):
+        part = await asyncio.to_thread(self._part)
+        if not hasattr(part, "set_mode"):
+            return await super().set_percent_open(percent_open, extra=extra, timeout=timeout, **kwargs)
+        if not 0.0 <= percent_open <= 1.0:
+            raise ValueError("percent_open must be between 0 (closed) and 1 (open)")
+        close = np.asarray(part._joint_pos_close, dtype=float)
+        target = close + percent_open * (np.asarray(part._joint_pos_open, dtype=float) - close)
+        self._percent_move += 1
+        move = self._percent_move
+        self._moving += 1
+        try:
+            # Publish on the event loop so an older call can't land after a newer one. dexcontrol's own wait
+            # (exit_on_reach) blocks a thread, so wait here instead, the same way: until reached or move_time_s.
+            part.set_joint_pos(target)
+            deadline = time.monotonic() + self.move_time_s
+            while move == self._percent_move and time.monotonic() < deadline:
+                if np.max(np.abs(np.asarray(await asyncio.to_thread(part.get_joint_pos)) - target)) <= 0.05:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            self._moving -= 1
+
+    async def get_percent_open(self, *, extra=None, timeout=None, **kwargs) -> float:
+        part = await asyncio.to_thread(self._part)
+        if not hasattr(part, "set_mode"):
+            return await super().get_percent_open(extra=extra, timeout=timeout, **kwargs)
+        close = np.asarray(part._joint_pos_close, dtype=float)
+        travel = np.asarray(part._joint_pos_open, dtype=float) - close
+        pos = np.asarray(await asyncio.to_thread(part.get_joint_pos), dtype=float)
+        return float(np.clip(np.mean((pos - close) / travel), 0.0, 1.0))
+
+    async def get_properties(self, *, extra=None, timeout=None, **kwargs) -> GripperBase.Properties:
+        part = await asyncio.to_thread(self._part)
+        return GripperBase.Properties(percent_open_supported=hasattr(part, "set_mode"))
+
     async def stop(self, *, extra=None, timeout=None, **kwargs):
+        self._percent_move += 1
+
         def halt():
             part = self._part()
             if hasattr(part, "stop"):

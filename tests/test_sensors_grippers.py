@@ -264,6 +264,19 @@ def test_dexgripper_percent_open_interpolates_close_to_open(monkeypatch):
             run(g.set_percent_open(bad))
 
 
+def test_dexgripper_holding_follows_percent_open(monkeypatch):
+    monkeypatch.setenv("ROBOT_CONFIG", "vega_1p_gripper")
+    monkeypatch.setattr(sim, "ROBOT", sim.SimRobot())
+    g = make(Gripper, hand="right_hand", move_time_s=0.1)
+    run(g.grab())
+    run(g.set_percent_open(1.0))  # opened after a grab: not holding
+    assert not run(g.is_holding_something()).is_holding_something
+    sim.ROBOT.right_hand.block_at = 0.5  # an object stops the jaw halfway
+    run(g.open())
+    run(g.set_percent_open(0.0))  # closed onto it without grab(): holding
+    assert run(g.is_holding_something()).is_holding_something
+
+
 def test_dexgripper_new_percent_open_target_cancels_the_one_in_flight(monkeypatch):
     monkeypatch.setenv("ROBOT_CONFIG", "vega_1p_gripper")
     monkeypatch.setattr(sim, "ROBOT", sim.SimRobot())

@@ -21,6 +21,11 @@ from .arm import COLLISION_MODES, KINEMATICS_DIR, VARIANTS, variant_from_robot_n
 HANDS = ("left_hand", "right_hand")
 
 
+def _is_dexgripper(part) -> bool:
+    """DexGripper (one jaw joint) vs F5D6 hand: only the DexGripper has set_mode."""
+    return hasattr(part, "set_mode")
+
+
 class Gripper(GripperBase, EasyResource):
     """A Vega end effector: the DexGripper or an F5D6 dexterous hand.
 
@@ -122,16 +127,23 @@ class Gripper(GripperBase, EasyResource):
 
         return await asyncio.to_thread(check)
 
-    # Percent open is DexGripper only (it has set_mode; F5D6 hands don't). The F5D6 hands open and close
-    # in two steps to clear the thumb, which a straight line between the poses would skip.
+    # Percent open is DexGripper only. The F5D6 hands open and close in two steps to clear the thumb,
+    # which a straight line between the poses would skip.
+    @staticmethod
+    def _line(part) -> tuple[np.ndarray, np.ndarray]:
+        """The close pose and the open-minus-close travel: percent p is close + p * travel."""
+        close = np.asarray(part._joint_pos_close, dtype=float)
+        return close, np.asarray(part._joint_pos_open, dtype=float) - close
+
     async def set_percent_open(self, percent_open: float, *, extra=None, timeout=None, **kwargs):
         part = await asyncio.to_thread(self._part)
-        if not hasattr(part, "set_mode"):
+        if not _is_dexgripper(part):
             return await super().set_percent_open(percent_open, extra=extra, timeout=timeout, **kwargs)
         if not 0.0 <= percent_open <= 1.0:
             raise ValueError("percent_open must be between 0 (closed) and 1 (open)")
-        close = np.asarray(part._joint_pos_close, dtype=float)
-        target = close + percent_open * (np.asarray(part._joint_pos_open, dtype=float) - close)
+        close, travel = self._line(part)
+        target = close + percent_open * travel
+        self._closed = percent_open == 0.0  # only a full close counts as a grasp for is_holding_something
         self._percent_move += 1
         move = self._percent_move
         self._moving += 1
@@ -149,16 +161,15 @@ class Gripper(GripperBase, EasyResource):
 
     async def get_percent_open(self, *, extra=None, timeout=None, **kwargs) -> float:
         part = await asyncio.to_thread(self._part)
-        if not hasattr(part, "set_mode"):
+        if not _is_dexgripper(part):
             return await super().get_percent_open(extra=extra, timeout=timeout, **kwargs)
-        close = np.asarray(part._joint_pos_close, dtype=float)
-        travel = np.asarray(part._joint_pos_open, dtype=float) - close
+        close, travel = self._line(part)
         pos = np.asarray(await asyncio.to_thread(part.get_joint_pos), dtype=float)
         return float(np.clip(np.mean((pos - close) / travel), 0.0, 1.0))
 
     async def get_properties(self, *, extra=None, timeout=None, **kwargs) -> GripperBase.Properties:
         part = await asyncio.to_thread(self._part)
-        return GripperBase.Properties(percent_open_supported=hasattr(part, "set_mode"))
+        return GripperBase.Properties(percent_open_supported=_is_dexgripper(part))
 
     async def stop(self, *, extra=None, timeout=None, **kwargs):
         self._percent_move += 1
@@ -178,8 +189,7 @@ class Gripper(GripperBase, EasyResource):
     def _load_model(self) -> dict | None:
         """The bundled model JSON for the installed end effector (F5D6 hand or DexGripper), or None."""
         if self._model is None and self.variant is not None:
-            names = self._part().joint_name
-            kind = "gripper" if any("gripper" in n for n in names) else "f5d6"
+            kind = "gripper" if _is_dexgripper(self._part()) else "f5d6"
             sub = "mesh_collision/" if self.collision == "meshes" else ""
             path = KINEMATICS_DIR / self.variant / f"{sub}hand_{kind}_{self.hand.split('_')[0]}.json"
             model = json.loads(path.read_text())

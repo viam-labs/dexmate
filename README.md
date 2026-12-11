@@ -129,6 +129,10 @@ a joint stalled short of closed, or (V2 hands) fingertip force.
 
 `DoCommand`: `{"set_mode": "mit" | "velocity" | "force"}` (DexGripper), `{"get_finger_tip_force": true}` (V2 hands).
 
+`SetPercentOpen`/`GetPercentOpen` (DexGripper only): 0 is Dexmate's close position, 1 its open position, in a straight
+line between them. A new target or `Stop` ends the move in flight. F5D6 hands report `percent_open_supported: false`, since
+they open and close in two steps to clear the thumb.
+
 ### `viam-labs:dexmate:force-torque`
 
 Wrist force/torque sensor (`sensor` API). Readings: `fx`, `fy`, `fz` (N), `tx`, `ty`, `tz` (N·m) and the

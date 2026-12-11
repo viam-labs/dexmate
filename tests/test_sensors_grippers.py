@@ -245,6 +245,79 @@ def test_sim_end_effectors_match_dexbot_configs():
         assert list(sim_cls.OPEN) == cfg.pose_pool["open"] and list(sim_cls.CLOSE) == cfg.pose_pool["close"]
 
 
+def test_dexgripper_percent_open_interpolates_close_to_open(monkeypatch):
+    monkeypatch.setenv("ROBOT_CONFIG", "vega_1p_gripper")
+    monkeypatch.setattr(sim, "ROBOT", sim.SimRobot())
+    g = make(Gripper, hand="right_hand")
+    assert run(g.get_properties()).percent_open_supported is True
+    for percent, joint in ((0.0, sim._DexGripper.CLOSE[0]), (0.5, sim._DexGripper.OPEN[0] / 2), (1.0, sim._DexGripper.OPEN[0])):
+        run(g.set_percent_open(percent))
+        assert sim.ROBOT.right_hand.get_joint_pos() == pytest.approx([joint])
+        assert run(g.get_percent_open()) == pytest.approx(percent)
+    assert not run(g.is_moving())
+    sim.ROBOT.right_hand._pos = np.array([sim._DexGripper.OPEN[0] * 0.25])  # read-back inverts the line
+    assert run(g.get_percent_open()) == pytest.approx(0.25)
+    sim.ROBOT.right_hand._pos = np.array([sim._DexGripper.OPEN[0] + 0.1])  # past open clamps
+    assert run(g.get_percent_open()) == 1.0
+    for bad in (-0.1, 1.1, math.nan):
+        with pytest.raises(ValueError, match="percent_open"):
+            run(g.set_percent_open(bad))
+
+
+def test_dexgripper_holding_follows_percent_open(monkeypatch):
+    monkeypatch.setenv("ROBOT_CONFIG", "vega_1p_gripper")
+    monkeypatch.setattr(sim, "ROBOT", sim.SimRobot())
+    g = make(Gripper, hand="right_hand", move_time_s=0.1)
+    run(g.grab())
+    run(g.set_percent_open(1.0))  # opened after a grab: not holding
+    assert not run(g.is_holding_something()).is_holding_something
+    sim.ROBOT.right_hand.block_at = 0.5  # an object stops the jaw halfway
+    run(g.open())
+    run(g.set_percent_open(0.0))  # closed onto it without grab(): holding
+    assert run(g.is_holding_something()).is_holding_something
+
+
+def test_dexgripper_new_percent_open_target_cancels_the_one_in_flight(monkeypatch):
+    monkeypatch.setenv("ROBOT_CONFIG", "vega_1p_gripper")
+    monkeypatch.setattr(sim, "ROBOT", sim.SimRobot())
+    jaw = sim.ROBOT.right_hand
+    targets = []
+    monkeypatch.setattr(jaw, "set_joint_pos", lambda pos, **kw: targets.append(float(pos[0])))  # jaw never arrives
+    g = make(Gripper, hand="right_hand", move_time_s=5.0)
+
+    async def go():
+        first = asyncio.create_task(g.set_percent_open(0.0))  # the jaw starts open
+        await asyncio.sleep(0.05)
+        assert await g.is_moving() and not first.done()
+        second = asyncio.create_task(g.set_percent_open(0.5))
+        await asyncio.wait_for(first, 0.5)  # the older call returns promptly
+        assert await g.is_moving() and not second.done()
+        jaw._pos = np.array([targets[-1]])  # the jaw reaches the newer target
+        await asyncio.wait_for(second, 0.5)
+        assert not await g.is_moving()
+
+        third = asyncio.create_task(g.set_percent_open(0.0))
+        await asyncio.sleep(0.05)
+        await g.stop()
+        await asyncio.wait_for(third, 0.5)
+        assert not await g.is_moving()
+
+    run(go())
+    assert targets == pytest.approx([0.0, sim._DexGripper.OPEN[0] / 2, 0.0])
+
+
+def test_f5d6_hand_does_not_support_percent_open():
+    from viam.errors import MethodNotImplementedError
+
+    g = make(Gripper, hand="left_hand")
+    assert run(g.get_properties()).percent_open_supported is False
+    with pytest.raises(MethodNotImplementedError):
+        run(g.set_percent_open(0.5))
+    with pytest.raises(MethodNotImplementedError):
+        run(g.get_percent_open())
+    assert sim.ROBOT.left_hand.get_joint_pos() == pytest.approx(sim._Hand.OPEN)
+
+
 def test_robot_config_selects_dexgripper_in_sim(monkeypatch):
     monkeypatch.setenv("ROBOT_CONFIG", "vega_1p_gripper")
     monkeypatch.setenv("ROBOT_NAME", "dm/vgsim-1p")
